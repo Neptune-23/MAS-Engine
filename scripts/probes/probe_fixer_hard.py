@@ -1,10 +1,10 @@
 """难度梯度实测：fixer 在非算术类缺陷上到底能不能修。
 
 每个用例都是「真实 pytest 失败 -> 生产同款 fixer 提示词 -> 写回 -> 再跑 pytest」。
+系统提示词直接取自 production（build_fixer_system_prompt），避免探针与线上漂移。
 同时对比两种报错喂法：
-    head400   生产现状（error_message[:400]，只给开头）
-    assert    只给断言块（把 pytest 里真正有用的那几行挑出来）
-用来区分「模型不会」还是「提示词把关键行截掉了」。
+    head400   改造前的历史喂法（error_message[:400]，只给开头）
+    verdict+src  现在的生产喂法（判据行 + 失败用例源码，见 condense_error_message）
 """
 
 from __future__ import annotations
@@ -19,15 +19,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from adapters.python_adapter import PythonAdapter  # noqa: E402
-from mcp_server.llm_provider import get_llm_provider  # noqa: E402
-from runtime.session import classify_fixer_output  # noqa: E402
-
-FIXER_SYSTEM = (
-    "你是一个代码修复专家 Fixer。请修复 PYTHON 代码缺陷。\n"
-    "硬性输出要求：\n"
-    "1. 只输出目标文件的完整内容，纯代码，不要 JSON、不要解释、不要多文件；\n"
-    "2. 除目标文件外不输出任何其他内容。"
+from mcp_server.llm_provider import TruncatedError, get_llm_provider  # noqa: E402
+from runtime.session import (  # noqa: E402
+    build_fixer_system_prompt,
+    classify_fixer_output,
+    condense_error_message,
 )
+
+FIXER_SYSTEM = build_fixer_system_prompt("PYTHON")
 
 
 CASES = [
@@ -161,14 +160,30 @@ def main() -> int:
                 print(f"[{name}] ✗ 用例本身没失败，跳过")
                 continue
 
-            for variant in ("head400", "assert"):
-                error_text = err[:400] if variant == "head400" else assertion_block(err)
-                raw = provider.generate_response(
-                    system_prompt=FIXER_SYSTEM,
-                    user_prompt=build_prompt(error_text, buggy),
-                    temperature=0.1,
-                    current_state="self_healing",
-                )
+            for variant in ("head400", "verdict+src"):
+                error_text = err[:400] if variant == "head400" else condense_error_message(err)
+                try:
+                    raw = provider.generate_response(
+                        system_prompt=FIXER_SYSTEM,
+                        user_prompt=build_prompt(error_text, buggy),
+                        temperature=0.1,
+                        current_state="self_healing",
+                    )
+                except TruncatedError as exc:
+                    rows.append(
+                        {
+                            "case": name,
+                            "variant": variant,
+                            "verdict": "TRUNC",
+                            "bleed": False,
+                            "json": False,
+                            "tok": (exc.metrics or {}).get("completion_tokens"),
+                            "sec": (exc.metrics or {}).get("elapsed_s"),
+                            "trunc": True,
+                        }
+                    )
+                    print(f"[{name}][{variant}] TRUNC  产物按约定丢弃: {exc}")
+                    continue
                 fixed = adapter.clean_format_code(raw)
                 noop, noop_reason = classify_fixer_output(fixed, buggy)
                 if noop:
@@ -224,10 +239,12 @@ def main() -> int:
         )
     passed = sum(1 for r in rows if r["verdict"] == "PASS")
     noops = sum(1 for r in rows if r["verdict"] == "NOOP")
-    real_fail = sum(1 for r in rows if r["verdict"] in ("FAIL", "SYNTAX"))
+    real_fail = sum(1 for r in rows if r["verdict"] in ("FAIL", "SYNTAX", "TRUNC"))
     print(f"\n通过 {passed}/{len(rows)}，空转 {noops}（守卫已拦截，未写盘），真失败 {real_fail}")
     return 0 if real_fail == 0 else 1
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+

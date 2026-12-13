@@ -63,6 +63,74 @@ MAX_PLANNED_FILES = 5
 # 每次重试都消耗一轮迭代预算，必须有个明确的止损点。
 FIXER_NOOP_LIMIT = 2
 
+# 报错喂料总预算。原先是 [:400]，长 traceback 时判据行会被截到窗口之外。
+ERROR_FEED_LIMIT = 600
+
+# pytest 断言自省行（"E    +  where 200.13 = tax(200, 0.13)"）对 6.7B 是噪声：
+# 实测带上它们会把 price*(1+rate) 改成 price*rate。
+_ERROR_INTROSPECTION_RE = re.compile(r"E\s+\+")
+
+
+def condense_error_message(text: str, limit: int = ERROR_FEED_LIMIT) -> str:
+    """报错喂料：只留判据行 + 失败用例源码，不搬整段 traceback。
+
+    实测（scripts/probes/probe_feed_variants.py，同用例多次采样，6.7B 4-bit）：
+
+    1. `error_message[:400]` 靠运气：判据行恰好落进窗口才修得对；
+    2. 「开头 + 结尾」更差：pytest 输出的结尾是 pytest-asyncio 的
+       DeprecationWarning，不是结论——把 warnings 喂给模型会直接改错方向；
+    3. 只留 `E ` 判据行会丢契约：知道「DID NOT RAISE KeyError」但看不到
+       `with pytest.raises(...)`，模型只能瞎猜该抛什么。
+
+    所以按行挑两类：判据行（E / > / FAILED）和失败用例源码行
+    （def test_ / assert / with pytest.raises）。断言自省产生的
+    `E    +  where ...` 属于噪声，剔除。挑不到判据行时回退到开头截断。
+    """
+    raw = (text or "").strip()
+    verdicts = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if _ERROR_INTROSPECTION_RE.match(s):
+            continue
+        if (
+            s.startswith("E ")
+            or s.startswith("> ")
+            or s.startswith("FAILED ")
+            or s.startswith("def test_")
+            or s.startswith("assert ")
+            or "with pytest.raises" in s
+        ):
+            verdicts.append(line.rstrip())
+    if not verdicts:
+        return raw[:limit]
+
+    out, used = [], 0
+    for line in verdicts:
+        if used + len(line) + 1 > limit:
+            break
+        out.append(line)
+        used += len(line) + 1
+    return "\n".join(out)
+
+
+def build_fixer_system_prompt(language: str) -> str:
+    """fixer 的系统提示词，必须与训练目标一致。
+
+    fixer adapter 的训练样本输出是 {"target_file": ..., "fixed_content": ...} 信封
+    （scripts/generate_training_data.py:153）。早期版本要求「纯代码、不要 JSON」，
+    模型仍有 6/8 概率自发吐信封——A/B 实测（scripts/probes/probe_fixer_prompt_ab.py）：
+    对齐后合法 JSON 从 6/8 提到 8/8，PASS 仍是 7/8，没有能力损失。
+    """
+    return (
+        f"你是一个代码修复专家 Fixer。请修复 {language} 代码缺陷。\n"
+        "硬性输出要求：\n"
+        "1. 只输出一个 JSON 对象，不要解释、不要 markdown 围栏、不要多文件；\n"
+        '2. JSON 必须含 "target_file" 与 "fixed_content" 两个字段，'
+        "fixed_content 是修复后的完整文件内容；\n"
+        "3. 不要省略未改动的部分，不要用省略号代替代码。"
+    )
+
+
 
 def classify_fixer_output(fixed_code: str, source_content: str) -> tuple[bool, str]:
     """判断 fixer 输出是否等于「什么都没做」。返回 (is_noop, reason)。
@@ -1251,22 +1319,17 @@ class TaskSession:
                 source_content = f.read()
 
         last_rejection = self.context.get("last_rejection") or ""
-        fixer_system = (
-            f"你是一个代码修复专家 Fixer。请修复 {self.adapter.name.upper()} 代码缺陷。\n"
-            "硬性输出要求：\n"
-            "1. 只输出目标文件的完整内容，纯代码，不要 JSON、不要解释、不要多文件；\n"
-            "2. 除目标文件外不输出任何其他内容。"
-        )
+        fixer_system = build_fixer_system_prompt(self.adapter.name.upper())
         fixer_user_prompt = (
             f"文件: {target_rel_file}\n"
             f"结论: {report_data.get('reason', '')}\n"
-            f"报错信息:\n{report_data.get('error_message', '')[:400]}\n"
+            f"报错信息:\n{condense_error_message(report_data.get('error_message', ''))}\n"
             f"源码:\n{source_content}"
         )
         if last_rejection:
             fixer_user_prompt += (
                 f"\n\n上一次生成被门禁拒绝，原因: {last_rejection[:200]}\n"
-                f"这次必须直接输出修正后的完整源码。"
+                f"这次必须给出与原文件不同的完整源码，并放进 fixed_content 字段。"
             )
 
         # ===== RSI 递归自进化快车道 =====
