@@ -14,10 +14,12 @@ from typing import Optional
 
 from kernel.evolution.miner import InducedPattern
 from kernel.evolution.patch import extract_edits
+from kernel.evolution.pool import archive_skill
 
 # 技能目录下的运行期子目录，不参与加载
 STATE_DIRNAME = "_state"
 EVICTED_DIRNAME = "_evicted"
+SNAPSHOT_DIRNAME = "snapshots"
 
 
 def unglue(text: str) -> str:
@@ -35,9 +37,10 @@ def unglue(text: str) -> str:
 class SkillSynthesizer:
     """程序化技能合成器：把一次成功修复泛化成可重放的替换规则。"""
 
-    def __init__(self, output_skills_dir: Path = None):
+    def __init__(self, output_skills_dir: Path = None, snapshot_dir: Path = None):
         self.output_skills_dir = Path(output_skills_dir or "kernel/skills")
         self.output_skills_dir.mkdir(parents=True, exist_ok=True)
+        self.snapshot_dir = Path(snapshot_dir or (self.output_skills_dir / STATE_DIRNAME / SNAPSHOT_DIRNAME))
         self.last_reject_reason: str = ""
 
     def synthesize_skill(self, pattern: InducedPattern) -> Optional[Path]:
@@ -100,5 +103,19 @@ def execute_macro_fix(source_content: str, error_context: dict) -> tuple:
             self.output_skills_dir
             / f"auto_skill_{pattern.language}_{pattern.error_signature}.py"
         )
+        # 覆盖线上技能之前先存档：存不下来就不写。旧实现直接 write_text，
+        # 同一签名重新合成会把上一版内容抹掉，出问题无从回退。
+        if target_path.exists():
+            archived = archive_skill(
+                self.snapshot_dir,
+                target_path,
+                skill_id=pattern.pattern_id,
+                signature=pattern.error_signature,
+                reason="重新合成覆盖旧技能",
+            )
+            if archived is None:
+                self.last_reject_reason = "旧技能快照写入失败，放弃覆盖"
+                return None
+
         target_path.write_text(synthesized, encoding="utf-8")
         return target_path

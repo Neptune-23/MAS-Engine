@@ -10,7 +10,14 @@
 
 from .miner import InducedPattern, TrajectoryMiner
 from .patch import Edit, PatchResult, extract_edits
-from .pool import EVICT_AFTER, DuelLedger, SkillRecord, SkillState, is_holdout
+from .pool import (
+    EVICT_AFTER,
+    DuelLedger,
+    SkillRecord,
+    SkillState,
+    archive_skill,
+    is_holdout,
+)
 from .registry import EvolvedSkillRegistry
 from .synthesizer import SkillSynthesizer, unglue
 
@@ -25,6 +32,7 @@ __all__ = [
     "SkillState",
     "SkillSynthesizer",
     "TrajectoryMiner",
+    "archive_skill",
     "extract_edits",
     "is_holdout",
     "unglue",

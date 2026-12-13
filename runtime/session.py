@@ -1956,6 +1956,17 @@ class TaskSession:
                         {"pattern_id": pattern.pattern_id, "reason": reason},
                     )
             reloaded = self.skill_registry.reload_skills()
+            blocked = getattr(self.skill_registry, "promotion_blocked", []) or []
+            for item in blocked:
+                _w(
+                    f"🛑 [RSI] 晋升被拒（快照没建出来）: "
+                    f"{item.get('from')} -> {item.get('to')}\n"
+                )
+            if blocked:
+                self.emit(
+                    "skill_promotion_blocked",
+                    {"count": len(blocked), "items": blocked},
+                )
             if reloaded > 0:
                 _w(f"🌱 [RSI-Evolution] 当前挂载技能数: {reloaded}\n")
                 self.emit("skill_reload", {"count": reloaded})

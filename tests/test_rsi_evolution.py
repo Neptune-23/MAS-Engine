@@ -285,3 +285,152 @@ def test_miner_skips_evicted_trajectory(tmp_path):
     miner = TrajectoryMiner(telemetry_dir=telemetry)
     assert len(miner.mine_successful_patterns(min_frequency=1, skip_holdout=False)) == 1
     assert miner.mine_successful_patterns(min_frequency=1, evicted_trajectories={"trace_bad"}) == []
+
+
+# ------------------------------------------------------------ 版本单调
+
+def test_version_increases_only_on_content_change(tmp_path):
+    """版本号跟着内容走：同一份内容反复加载不该涨版本，换了内容才涨。"""
+    state = SkillState(tmp_path / "state.json")
+    first = state.upsert("pat_a", "sig1", "/tmp/a.py", content_sha="aaa")
+    assert first.version == 1
+
+    state.upsert("pat_a", "sig1", "/tmp/a.py", content_sha="aaa")
+    assert state.get("pat_a").version == 1, "内容没变不该涨版本"
+
+    state.upsert("pat_a", "sig1", "/tmp/a.py", content_sha="bbb")
+    assert state.get("pat_a").version == 2
+
+    state.save()
+    assert SkillState(tmp_path / "state.json").get("pat_a").version == 2, "版本必须落盘"
+
+
+def test_version_never_reused_after_eviction(tmp_path):
+    """淘汰掉的 v1 不能被后来的新技能复用，否则账本上的 v1 指向两份东西。"""
+    state = SkillState(tmp_path / "state.json")
+    state.upsert("pat_a", "sig1", "/tmp/a.py", content_sha="aaa")
+    for _ in range(EVICT_AFTER):
+        state.apply_loss("pat_a")
+    assert state.get("pat_a").evicted
+
+    state.upsert("pat_b", "sig1", "/tmp/b.py", content_sha="bbb")
+    assert state.get("pat_b").version == 2
+
+
+def test_incumbent_survives_restart(tmp_path):
+    """incumbent 必须落盘：重启后如果忘了上一任是谁，快照门就永远不触发。"""
+    state = SkillState(tmp_path / "state.json")
+    state.upsert("pat_a", "sig1", "/tmp/a.py")
+    state.set_incumbent("sig1", "pat_a", 1)
+    state.save()
+
+    again = SkillState(tmp_path / "state.json")
+    assert again.incumbent_id("sig1") == "pat_a"
+    assert again.incumbent_version("sig1") == 1
+
+
+# ------------------------------------------------------------ 改动前快照
+
+def _write_stub_skill(path: Path, pattern_id: str, signature: str) -> None:
+    path.write_text(
+        f'''SKILL_META = {{
+    "pattern_id": "{pattern_id}",
+    "language": "python",
+    "error_signature": "{signature}",
+}}
+EDITS = []
+
+
+def execute_macro_fix(source_content, error_context):
+    return False, source_content
+''',
+        encoding="utf-8",
+    )
+
+
+def test_synthesizer_snapshots_before_overwrite(tmp_path):
+    """覆盖同一签名的旧技能前，旧的字节必须先落进快照。"""
+    skills = tmp_path / "skills"
+    synth = SkillSynthesizer(output_skills_dir=skills)
+    path = synth.synthesize_skill(_pattern())
+    before = path.read_bytes()
+
+    changed = FIXED.replace("(1.0 - discount)", "(1.0 - discount)  # v2")
+    assert synth.synthesize_skill(_pattern(fixed_code=changed)) is not None
+
+    snaps = list((skills / "_state" / "snapshots").rglob("skill.py"))
+    assert len(snaps) == 1
+    assert snaps[0].read_bytes() == before, "快照里必须是覆盖前的内容"
+
+
+def test_synthesizer_aborts_when_snapshot_fails(tmp_path):
+    """快照建不出来就不许覆盖——宁可这轮不学，也不许把旧版本弄丢。"""
+    skills = tmp_path / "skills"
+    synth = SkillSynthesizer(output_skills_dir=skills)
+    path = synth.synthesize_skill(_pattern())
+    before = path.read_text(encoding="utf-8")
+
+    (skills / "_state").write_text("blocked", encoding="utf-8")
+
+    changed = FIXED.replace("(1.0 - discount)", "(1.0 - discount)  # v2")
+    assert synth.synthesize_skill(_pattern(fixed_code=changed)) is None
+    assert path.read_text(encoding="utf-8") == before
+    assert "快照" in synth.last_reject_reason
+
+
+def test_promotion_snapshots_outgoing_incumbent(tmp_path):
+    """换人前给下台的技能存档，且同一内容不重复存。"""
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    sig = "abcdef123456"
+    old = skills / "auto_skill_python_pat_old.py"
+    new = skills / "auto_skill_python_pat_new.py"
+    _write_stub_skill(old, "pat_old", sig)
+    _write_stub_skill(new, "pat_new", sig)
+    old_text = old.read_text(encoding="utf-8")
+
+    state = SkillState(skills / "_state" / "skills_state.json")
+    state.upsert("pat_old", sig, str(old))
+    state.set_incumbent(sig, "pat_old")
+    state.upsert("pat_new", sig, str(new))
+    for _ in range(3):
+        state.apply_win("pat_new")
+    state.save()
+
+    reg = EvolvedSkillRegistry(skills_dir=skills)
+    assert reg._loaded_skills[sig][0]["pattern_id"] == "pat_new"
+    assert not reg.promotion_blocked
+
+    snaps = list((skills / "_state" / "snapshots").rglob("skill.py"))
+    assert len(snaps) == 1
+    assert snaps[0].read_text(encoding="utf-8") == old_text
+
+    # 再加载一次：incumbent 没变，不该重复存档
+    EvolvedSkillRegistry(skills_dir=skills)
+    assert len(list((skills / "_state" / "snapshots").rglob("skill.py"))) == 1
+
+
+def test_promotion_aborted_when_snapshot_fails(tmp_path):
+    """快照目录不可写时，挑战者不上台，线上继续用旧 incumbent。"""
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    sig = "abcdef123456"
+    old = skills / "auto_skill_python_pat_old.py"
+    new = skills / "auto_skill_python_pat_new.py"
+    _write_stub_skill(old, "pat_old", sig)
+    _write_stub_skill(new, "pat_new", sig)
+
+    state = SkillState(skills / "_state" / "skills_state.json")
+    state.upsert("pat_old", sig, str(old))
+    state.set_incumbent(sig, "pat_old")
+    state.upsert("pat_new", sig, str(new))
+    for _ in range(3):
+        state.apply_win("pat_new")
+    state.save()
+
+    (skills / "_state" / "snapshots").write_text("blocked", encoding="utf-8")
+
+    reg = EvolvedSkillRegistry(skills_dir=skills)
+    assert reg._loaded_skills[sig][0]["pattern_id"] == "pat_old"
+    assert reg.promotion_blocked
+    assert reg.state.incumbent_id(sig) == "pat_old"

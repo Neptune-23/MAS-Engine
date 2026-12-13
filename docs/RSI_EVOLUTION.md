@@ -60,10 +60,32 @@ def execute_macro_fix(source_content, error_context):
 - `is_holdout(sig)`：签名十六进制值对 5 取模，余 0 即 20% 永不进 miner；
 - 连败 3 次（`EVICT_AFTER`）→ 标记 `evicted_at` → 技能文件移入 `_evicted/` → 不再加载。
 
+### 版本与快照（本轮新增）
+
+- `SkillRecord` 增 `version` 与 `content_sha`。版本按**签名**单调递增：内容变了才 +1，
+  且新号一定大于该签名已用过的最高号（`max_version + 1`）。淘汰记录留在账本里，
+  所以被淘汰的 v1 不会被后来的技能复用——账本上的 v3 永远指同一份内容。
+  因为按签名计数，换内容时会跳号（v1 → v3 而 v2 属于同签名的另一个候选），这是
+  有意的：宁可跳号，也不许一号两用。
+- `archive_skill()`：内容寻址快照，路径 `<skills>/_state/snapshots/<sig>/<sha12>/skill.py`
+  加一份 `manifest.json`（skill_id / version / 来源路径 / 时间 / 原因）。同内容重复归档
+  直接复用，结构上就不存在「覆盖已有快照」。
+- **快照门**：两个会改动线上状态的位置都必须先存档，失败即中止——
+  `SkillSynthesizer.synthesize_skill()` 覆盖同名文件之前（失败则 `last_reject_reason`
+  记「旧技能快照写入失败，放弃覆盖」并返回 `None`）；
+  `EvolvedSkillRegistry.reload_skills()` 把 incumbent 换给另一个 skill_id 之前
+  （失败则留在旧 incumbent，并往 `promotion_blocked` 记一条，session 打
+  `skill_promotion_blocked` 事件）。
+- `incumbents` 映射随 `skills_state.json` 一起落盘（`signature -> skill_id + version`）。
+  不落盘的话每次重启都从空开始，就没有「之前是谁」可比，快照门永远不触发。
+
 ### registry.py：线上只用 incumbent
 
 同一签名允许多个候选，但**快车道只走 incumbent**（胜率 → 胜场 → skill_id 稳定排序）。
 挑战者要上位必须先在账本里赢过它，与 `plan_v1` 的"离线对决、线上只用 incumbent"一致。
+
+`reload_skills()` 是唯一产生状态切换的地方（`record_duel` 只记账不换人，避免任务中途
+换技能），所以晋升门只放在这里就够：换人 → 先给下台者存档 → 存档失败就不换。
 
 ## 三、胜负口径
 
@@ -80,7 +102,7 @@ telemetry step 现在会写 `skill_id` 与 `signature`，赛后能归因到具�
 
 ### 单元/契约测试
 
-`tests/test_rsi_evolution.py` 13 个用例：
+`tests/test_rsi_evolution.py` 20 个用例：
 
 | 用例 | 验证点 |
 | --- | --- |
@@ -97,8 +119,15 @@ telemetry step 现在会写 `skill_id` 与 `signature`，赛后能归因到具�
 | `test_duel_ledger_marks_holdout` | 账本落盘带 `is_holdout` 与时间戳 |
 | `test_miner_skips_holdout_samples` | hold-out 签名不入训练集 |
 | `test_miner_skips_evicted_trajectory` | 已淘汰技能的来源轨迹跳过（淘汰即回滚） |
+| `test_version_increases_only_on_content_change` | 内容没变不涨版本，换了内容才涨，且落盘 |
+| `test_version_never_reused_after_eviction` | 淘汰的 v1 不被后来的新技能复用 |
+| `test_incumbent_survives_restart` | incumbent 与版本随状态文件持久化 |
+| `test_synthesizer_snapshots_before_overwrite` | 覆盖前旧字节进快照，快照内容 == 覆盖前内容 |
+| `test_synthesizer_aborts_when_snapshot_fails` | 快照写不了就不覆盖，原文件字节不变 |
+| `test_promotion_snapshots_outgoing_incumbent` | 换人前给下台者存档；重复加载不重复存 |
+| `test_promotion_aborted_when_snapshot_fails` | 快照失败则挑战者不上台，incumbent 不变 |
 
-全量基线：**199 passed**（原 186 + 新增 13），`ruff check kernel runtime tests scripts` 全绿。
+全量基线：**206 passed**（原 199 + 本轮 7），`ruff check kernel runtime tests scripts` 全绿。
 
 ### 磁盘级端到端（`scripts/probes/probe_rsi.py`）
 
@@ -113,6 +142,13 @@ telemetry step 现在会写 `skill_id` 与 `signature`，赛后能归因到具�
 [7] streak=1 → 2 → 3, evicted=True
 [8] 淘汰后文件数=1 仍加载=False 原文件存在=False
 [9] 对决账本 3 条  holdout 标记=[False, False, False]
+
+[10] 晋升、快照与版本
+    [10.1] 首任 incumbent=pat_old version=1
+    [10.2] 换人后 incumbent=pat_zulu  快照 1 份  内容等于覆盖前原字节=True  被拒=0
+    [10.3] 内容变更后 pat_old 版本 1 -> 3（只增，可跳号）
+    [10.4] incumbent 版本记录=2
+    [10.5] 签名内版本 [2, 3]  无重复=True
 结果: 全链路通过
 ```
 

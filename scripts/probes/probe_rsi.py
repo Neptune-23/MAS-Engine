@@ -4,6 +4,7 @@
     造 2 份成功遥测 -> miner 挖模式 -> synthesizer 合成补丁技能
     -> registry 装载并在真实文件上替换 -> 检查除目标行外其余字节不变
     -> 记 3 次连败 -> 验证文件被移入 _evicted 且不再加载
+    -> 挑战者上位 -> 验证下台者先被存档、版本单调递增
 
 用法：
     .\\.venv-run\\Scripts\\python.exe scripts\\probes\\probe_rsi.py
@@ -86,6 +87,77 @@ def build_telemetry(root: Path) -> Path:
     return telemetry
 
 
+def _stub_skill(pattern_id: str, signature: str) -> str:
+    return f'''SKILL_META = {{
+    "pattern_id": "{pattern_id}",
+    "language": "python",
+    "error_signature": "{signature}",
+}}
+EDITS = []
+
+
+def execute_macro_fix(source_content, error_context):
+    return False, source_content
+'''
+
+
+def phase_promotion(root: Path) -> bool:
+    """挑战者上位：下台者必须先存档，版本只增不复用。"""
+    print("\n[10] 晋升、快照与版本")
+    skills = root / "promo"
+    skills.mkdir()
+    sig = "cafebabe0011"
+
+    old = skills / "auto_skill_python_pat_old.py"
+    old.write_text(_stub_skill("pat_old", sig), encoding="utf-8")
+    old_bytes = old.read_bytes()
+
+    reg = EvolvedSkillRegistry(skills_dir=skills)
+    print(
+        f"    [10.1] 首任 incumbent={reg.state.incumbent_id(sig)} "
+        f"version={reg.state.incumbent_version(sig)}"
+    )
+
+    # 挑战者：名字排在 old 之后，0 胜时不会靠字典序抢台
+    challenger = skills / "auto_skill_python_pat_zulu.py"
+    challenger.write_text(_stub_skill("pat_zulu", sig), encoding="utf-8")
+    reg.reload_skills()
+    assert reg.state.incumbent_id(sig) == "pat_old", "字典序不该决定谁上台"
+
+    for _ in range(2):
+        reg.state.apply_win("pat_zulu")
+    reg.reload_skills()
+
+    inc = reg.state.incumbent_id(sig)
+    snaps = list((skills / "_state" / "snapshots").rglob("skill.py"))
+    same = len(snaps) == 1 and snaps[0].read_bytes() == old_bytes
+    print(
+        f"    [10.2] 换人后 incumbent={inc}  快照 {len(snaps)} 份  "
+        f"内容等于覆盖前原字节={same}  被拒={len(reg.promotion_blocked)}"
+    )
+
+    v_old_before = reg.state.get("pat_old").version
+    old.write_text(_stub_skill("pat_old", sig) + "\n# v2\n", encoding="utf-8")
+    reg.reload_skills()
+    v_old_after = reg.state.get("pat_old").version
+    print(f"    [10.3] 内容变更后 pat_old 版本 {v_old_before} -> {v_old_after}（只增，可跳号）")
+    print(f"    [10.4] incumbent 版本记录={reg.state.incumbent_version(sig)}")
+
+    versions = sorted(
+        r.version for r in reg.state._records.values() if r.signature == sig
+    )
+    no_reuse = len(versions) == len(set(versions))
+    print(f"    [10.5] 签名内版本 {versions}  无重复={no_reuse}")
+
+    return (
+        inc == "pat_zulu"
+        and same
+        and not reg.promotion_blocked
+        and v_old_after > v_old_before
+        and no_reuse
+    )
+
+
 def main() -> int:
     sig = TrajectoryMiner.extract_error_signature(ERR)
     print(f"[1] 签名 {sig}  hold-out={is_holdout(sig)}")
@@ -146,7 +218,15 @@ def main() -> int:
         holdout_flags = [d.get("is_holdout") for d in duels]
         print(f"[9] 对决账本 {len(duels)} 条  签名={sig}  holdout 标记={holdout_flags}")
 
-        ok = len(moved) >= 1 and not still_loaded and not path.exists() and len(duels) == 3
+        promo_ok = phase_promotion(root)
+
+        ok = (
+            len(moved) >= 1
+            and not still_loaded
+            and not path.exists()
+            and len(duels) == 3
+            and promo_ok
+        )
         print("\n结果:", "全链路通过" if ok else "链路存在断点")
         return 0 if ok else 1
 

@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import shutil
 import time
@@ -23,11 +24,20 @@ from kernel.evolution.pool import (
     DuelLedger,
     SkillRecord,
     SkillState,
+    archive_skill,
     is_holdout,
 )
-from kernel.evolution.synthesizer import EVICTED_DIRNAME, STATE_DIRNAME
+from kernel.evolution.synthesizer import EVICTED_DIRNAME, SNAPSHOT_DIRNAME, STATE_DIRNAME
 
 LoadedSkill = Tuple[Dict[str, Any], Callable]
+
+
+def _file_digest(path: Path) -> str:
+    """文件内容摘要，用来判断同名技能是否被换了内容。"""
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    except OSError:
+        return ""
 
 
 class EvolvedSkillRegistry:
@@ -38,6 +48,7 @@ class EvolvedSkillRegistry:
         self.skills_dir.mkdir(parents=True, exist_ok=True)
         self.state_dir = Path(state_dir or (self.skills_dir / STATE_DIRNAME))
         self.evicted_dir = self.skills_dir / EVICTED_DIRNAME
+        self.snapshot_dir = self.state_dir / SNAPSHOT_DIRNAME
 
         self.state = SkillState(self.state_dir / "skills_state.json")
         self.ledger = DuelLedger(self.state_dir / "duels.jsonl")
@@ -46,15 +57,22 @@ class EvolvedSkillRegistry:
         self._loaded_skills: Dict[str, LoadedSkill] = {}
         # 全部候选：signature -> [(meta, callable, path)]
         self._candidates: Dict[str, List[Tuple[Dict[str, Any], Callable, Path]]] = {}
+        # 因快照失败而被拒绝的晋升，供上层记日志
+        self.promotion_blocked: List[Dict[str, Any]] = []
         self.reload_skills()
 
     # ---------------------------------------------------------------- 加载
     def reload_skills(self) -> int:
-        """热加载技能目录，按账本决定每个签名的 incumbent。"""
+        """热加载技能目录，按账本决定每个签名的 incumbent。
+
+        换人不是「排序变了就换」：先把即将下台的技能存档，存不下来就留着旧的。
+        这是唯一会产生状态切换的地方，所以快照门放在这里就够了。
+        """
         self._loaded_skills.clear()
         self._candidates.clear()
+        self.promotion_blocked = []
 
-        for py_file in self.skills_dir.glob("auto_skill_*.py"):
+        for py_file in sorted(self.skills_dir.glob("auto_skill_*.py")):
             loaded = self._load_one(py_file)
             if loaded is None:
                 continue
@@ -68,19 +86,50 @@ class EvolvedSkillRegistry:
                 signature=sig,
                 path=str(py_file),
                 trajectory=str(meta.get("source_trajectory_id", "")),
+                content_sha=_file_digest(py_file),
             )
 
         for sig, entries in self._candidates.items():
-            incumbent_id = None
             record = self.state.incumbent(sig)
-            if record is not None:
-                incumbent_id = record.skill_id
+            if record is None:
+                continue
+
+            prev_id = self.state.incumbent_id(sig)
+            prev_version = self.state.incumbent_version(sig)
+            if prev_id and prev_id != record.skill_id:
+                previous = self.state.get(prev_id)
+                still_live = (
+                    previous is not None
+                    and not previous.evicted
+                    and Path(previous.path).exists()
+                )
+                if still_live:
+                    archived = archive_skill(
+                        self.snapshot_dir,
+                        Path(previous.path),
+                        skill_id=prev_id,
+                        signature=sig,
+                        version=prev_version,
+                        reason=f"incumbent {prev_id} -> {record.skill_id}",
+                    )
+                    if archived is None:
+                        self.promotion_blocked.append(
+                            {
+                                "signature": sig,
+                                "from": prev_id,
+                                "to": record.skill_id,
+                                "reason": "快照写入失败，保留原 incumbent",
+                            }
+                        )
+                        record = previous
+
+            self.state.set_incumbent(sig, record.skill_id, record.version)
+
             chosen = None
-            if incumbent_id:
-                for meta, fn, _path in entries:
-                    if meta.get("pattern_id") == incumbent_id:
-                        chosen = (meta, fn)
-                        break
+            for meta, fn, _path in entries:
+                if meta.get("pattern_id") == record.skill_id:
+                    chosen = (meta, fn)
+                    break
             # 账本里没有记录（老技能）时退化为字典序最小的那个，保证可用
             if chosen is None and entries:
                 chosen = (entries[0][0], entries[0][1])
@@ -226,12 +275,18 @@ class EvolvedSkillRegistry:
         )
 
     def _evict(self, record: SkillRecord) -> None:
-        """把被淘汰的技能文件移出加载范围，并记下时间。"""
+        """把被淘汰的技能文件移出加载范围，并记下时间。
+
+        文件名带版本号：同一个签名淘汰过 v3 和 v7，事后还能分清是谁。
+        """
         path = Path(record.path) if record.path else None
         if path is None or not path.exists():
             return
         self.evicted_dir.mkdir(parents=True, exist_ok=True)
-        target = self.evicted_dir / f"{path.stem}_{time.strftime('%Y%m%d%H%M%S')}.py"
+        target = (
+            self.evicted_dir
+            / f"{path.stem}_v{record.version}_{time.strftime('%Y%m%d%H%M%S')}.py"
+        )
         try:
             shutil.move(str(path), str(target))
         except OSError:
@@ -244,18 +299,23 @@ class EvolvedSkillRegistry:
         """给离线巡检/报告用的池子快照。"""
         out: Dict[str, Any] = {}
         for sig, entries in self._candidates.items():
-            records = [
-                {
-                    "skill_id": meta.get("pattern_id"),
-                    "path": str(path),
-                    "wins": (self.state.get(meta.get("pattern_id", "")) or SkillRecord("", "", "")).wins,
-                }
-                for meta, _fn, path in entries
-            ]
+            records = []
+            for meta, _fn, path in entries:
+                record = self.state.get(meta.get("pattern_id", ""))
+                records.append(
+                    {
+                        "skill_id": meta.get("pattern_id"),
+                        "path": str(path),
+                        "version": record.version if record else 0,
+                        "wins": record.wins if record else 0,
+                        "losses": record.losses if record else 0,
+                    }
+                )
+            incumbent = self._loaded_skills.get(sig)
             out[sig] = {
                 "holdout": is_holdout(sig),
                 "candidates": len(entries),
-                "incumbent": self._loaded_skills.get(sig, ({}, None))[0].get("pattern_id"),
+                "incumbent": incumbent[0].get("pattern_id") if incumbent else None,
                 "records": records,
             }
         return out
