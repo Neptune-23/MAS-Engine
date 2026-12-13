@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -1317,6 +1318,12 @@ class TaskSession:
                 "applied": heal_res.status == ChunkStatus.COMPLETED,
                 "passed": False,
                 "via": "rsi_fast_path" if hit else "llm",
+                # 记下是哪个技能干的、按哪条签名命中，收尾才好判胜负。
+                # 只记 via 不记 skill_id，等于赛后不知道是谁上的场。
+                "skill_id": skill_id if hit else "",
+                "signature": (
+                    TrajectoryMiner.extract_error_signature(err_text) if hit else ""
+                ),
             }
         )
 
@@ -1817,6 +1824,7 @@ class TaskSession:
         )
         _w(report)
         self._record_telemetry()
+        self._settle_duels()
         self._evolve_skills()
         self._backfill_harness()
 
@@ -1861,16 +1869,92 @@ class TaskSession:
         except Exception as exc:  # noqa: BLE001
             _w(f"📊 [Telemetry] 轨迹归档失败（不影响交付）: {exc}\n")
 
+    def _settle_duels(self) -> None:
+        """给本轮命中过快车道的技能记一局胜负。
+
+        没有榜就没有选择压力：技能只会越攒越多，错的也永远不下架。
+
+        判定口径：只有「收尾那一步、且整任务最终 SUCCESS」才算赢，
+        其余一律记负。这里不复用 ``_record_telemetry`` 回填的 ``passed``——
+        那条路径可能因为归档异常没跑到，胜负不能依赖别人写过的内存字段。
+        """
+        fast_steps = [
+            (idx, step)
+            for idx, step in enumerate(self.telemetry_steps)
+            if step.get("via") == "rsi_fast_path" and step.get("skill_id")
+        ]
+        if not fast_steps:
+            return
+
+        events = (
+            self.event_store.replay(self.task_id) if self.event_store is not None else []
+        )
+        succeeded = any(
+            e.get("kind") == EventKind.TASK_FINISHED
+            and str((e.get("payload") or {}).get("verdict", "")).upper() == "SUCCESS"
+            for e in events
+        )
+        last_idx = len(self.telemetry_steps) - 1
+
+        for idx, step in fast_steps:
+            skill_id = step["skill_id"]
+            signature = step.get("signature") or TrajectoryMiner.extract_error_signature(
+                step.get("error_input", "")
+            )
+            inputs_hash = hashlib.md5(
+                f"{step.get('error_input', '')}{step.get('source_slice', '')}".encode(
+                    "utf-8"
+                )
+            ).hexdigest()[:12]
+            won = succeeded and idx == last_idx
+            try:
+                if won:
+                    self.skill_registry.record_duel(
+                        signature,
+                        winner_id=skill_id,
+                        loser_id="",
+                        winner_kind="incumbent",
+                        inputs_hash=inputs_hash,
+                        note="快车道命中后验证通过",
+                    )
+                    _w(f"⚖️ [RSI] 技能 {skill_id} 记一胜\n")
+                else:
+                    record = self.skill_registry.record_loss(
+                        signature,
+                        skill_id,
+                        inputs_hash=inputs_hash,
+                        note="快车道命中但最终未通过",
+                    )
+                    if record is not None and record.evicted:
+                        _w(f"⚖️ [RSI] 技能 {skill_id} 连败达阈值，已淘汰并下架\n")
+            except Exception as exc:  # noqa: BLE001
+                _w(f"⚖️ [RSI] 对决记账失败（不影响交付）: {exc}\n")
+
     def _evolve_skills(self) -> None:
         """从成功轨迹里挖可复用的修复宏。
 
         ``min_frequency=2``：只出现一次的是偶然，不是模式。
         旧实现用 1，且异常被裸 ``pass`` 吞掉，挖失败也看不出原因。
+        合成被拒也要打原因——"学不到"和"坏了但没人发现"必须能分开。
         """
         try:
-            patterns = self.skill_miner.mine_successful_patterns(min_frequency=2)
+            evicted = (
+                self.skill_registry.state.evicted_trajectories()
+                if hasattr(self.skill_registry, "state")
+                else set()
+            )
+            patterns = self.skill_miner.mine_successful_patterns(
+                min_frequency=2, evicted_trajectories=evicted
+            )
             for pattern in patterns:
-                self.skill_synthesizer.synthesize_skill(pattern)
+                path = self.skill_synthesizer.synthesize_skill(pattern)
+                if path is None:
+                    reason = getattr(self.skill_synthesizer, "last_reject_reason", "")
+                    _w(f"🌱 [RSI] 跳过合成 {pattern.pattern_id}: {reason or '未知原因'}\n")
+                    self.emit(
+                        "skill_rejected",
+                        {"pattern_id": pattern.pattern_id, "reason": reason},
+                    )
             reloaded = self.skill_registry.reload_skills()
             if reloaded > 0:
                 _w(f"🌱 [RSI-Evolution] 当前挂载技能数: {reloaded}\n")

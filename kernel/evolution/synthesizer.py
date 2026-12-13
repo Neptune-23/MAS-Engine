@@ -1,59 +1,104 @@
+"""把挖掘到的模式编译成可精确重放的技能文件。
+
+旧实现生成的是 ``fixed = "<整份历史响应>"``：命中就把整个文件换成那个常量。
+同签名不同文件会让文件内容变成另一个文件；同文件上下文变了也会毁掉。
+现在只写 ``EDITS``：一组「原文块 → 替换块」，运行时要求每个原文块在目标
+文件里**恰好出现一次**，做不到就放弃。宁可修不了，也不许覆盖。
+"""
+
+from __future__ import annotations
+
 import ast
 from pathlib import Path
 from typing import Optional
 
 from kernel.evolution.miner import InducedPattern
+from kernel.evolution.patch import extract_edits
+
+# 技能目录下的运行期子目录，不参与加载
+STATE_DIRNAME = "_state"
+EVICTED_DIRNAME = "_evicted"
+
+
+def unglue(text: str) -> str:
+    """还原模型输出里可能残留的 BPE 空白标记。"""
+    return (
+        (text or "")
+        .replace("Ġ", " ")
+        .replace("Ċ", "\n")
+        .replace("ĉ", "\t")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+    )
 
 
 class SkillSynthesizer:
-    """程序化技能合成器：将高频成功轨迹泛化编译为确定性 Python 宏脚本"""
+    """程序化技能合成器：把一次成功修复泛化成可重放的替换规则。"""
 
     def __init__(self, output_skills_dir: Path = None):
         self.output_skills_dir = Path(output_skills_dir or "kernel/skills")
         self.output_skills_dir.mkdir(parents=True, exist_ok=True)
+        self.last_reject_reason: str = ""
 
     def synthesize_skill(self, pattern: InducedPattern) -> Optional[Path]:
-        """将模式合成为自洽的 Python 技能脚本"""
-        skill_filename = f"auto_skill_{pattern.language}_{pattern.error_signature}.py"
-        target_path = self.output_skills_dir / skill_filename
+        """返回技能文件路径；判定不可靠时返回 None，原因写在 ``last_reject_reason``。"""
+        self.last_reject_reason = ""
 
-        # 提取关键替换逻辑 (去除标记，只提取核心内容)
-        clean_fix = pattern.fixed_code.replace("Ġ", " ").replace("Ċ", "\n").replace("ĉ", "\t").strip()
-        code_body = clean_fix.replace("\\", "\\\\").replace('"', '\\"')
-
-        # 生成确定性宏技能源码模板
-        synthesized_py = f'''# -*- coding: utf-8 -*-
-"""
-MAS-RSI 自演化程序化技能: {pattern.pattern_id}
-触发特征签名: {pattern.error_signature}
-历史聚类验证次数: {pattern.occurrence_count}
-"""
-import re
-
-SKILL_META = {{
-    "pattern_id": "{pattern.pattern_id}",
-    "language": "{pattern.language}",
-    "error_signature": "{pattern.error_signature}",
-    "auto_generated": True
-}}
-
-def execute_macro_fix(source_content: str, error_context: dict) -> tuple[bool, str]:
-    """
-    确定性宏修复逻辑 (0 Token 消耗，直接执行物理修补)
-    """
-    fixed = """{code_body}"""
-    if fixed and fixed != source_content:
-        return True, fixed
-    return False, source_content
-'''
-
-        # 静态语法校验：确保合成的代码本身没有语法破损
-        try:
-            ast.parse(synthesized_py)
-        except SyntaxError:
+        source = unglue(pattern.source_slice)
+        fixed = unglue(pattern.fixed_code)
+        result = extract_edits(source, fixed)
+        if not result.ok:
+            self.last_reject_reason = result.reason
             return None
 
-        with open(target_path, "w", encoding="utf-8") as f:
-            f.write(synthesized_py)
+        edits_literal = ",\n    ".join(
+            f"({edit.old!r}, {edit.new!r})" for edit in result.edits
+        )
+        synthesized = f'''# -*- coding: utf-8 -*-
+"""MAS-RSI 自演化技能（局部补丁）：{pattern.pattern_id}
 
+触发签名: {pattern.error_signature}
+聚类次数: {pattern.occurrence_count}
+样本轨迹: {pattern.sample_trace_id}
+
+只做精确替换：每个原文块必须在目标文件中恰好出现一次。
+这不是保守，是必要条件——锚点不唯一时替换会打在错误的位置上。
+"""
+SKILL_META = {{
+    "pattern_id": {pattern.pattern_id!r},
+    "language": {pattern.language!r},
+    "error_signature": {pattern.error_signature!r},
+    "source_trajectory_id": {pattern.sample_trace_id!r},
+    "occurrence_count": {int(pattern.occurrence_count)},
+    "kind": "patch",
+    "auto_generated": True,
+}}
+
+EDITS = [
+    {edits_literal},
+]
+
+
+def execute_macro_fix(source_content: str, error_context: dict) -> tuple:
+    """按 EDITS 顺序重放替换；任一锚点不唯一即整体放弃。"""
+    if not EDITS:
+        return False, source_content
+    for old, new in EDITS:
+        if not old or source_content.count(old) != 1:
+            return False, source_content
+        source_content = source_content.replace(old, new, 1)
+    return True, source_content
+'''
+
+        try:
+            ast.parse(synthesized)
+        except SyntaxError as exc:
+            self.last_reject_reason = f"合成源码语法错误: {exc}"
+            return None
+
+        target_path = (
+            self.output_skills_dir
+            / f"auto_skill_{pattern.language}_{pattern.error_signature}.py"
+        )
+        target_path.write_text(synthesized, encoding="utf-8")
         return target_path

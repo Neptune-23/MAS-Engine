@@ -3,7 +3,9 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
+
+from kernel.evolution.pool import is_holdout
 
 
 @dataclass
@@ -49,11 +51,22 @@ class TrajectoryMiner:
 
         return hashlib.md5(raw_sig.encode("utf-8")).hexdigest()[:12]
 
-    def mine_successful_patterns(self, min_frequency: int = 1) -> List[InducedPattern]:
-        """扫描所有遥测会话，聚类出能够被程序化固化的高价值自愈模式"""
+    def mine_successful_patterns(
+        self,
+        min_frequency: int = 1,
+        skip_holdout: bool = True,
+        evicted_trajectories: Optional[set] = None,
+    ) -> List[InducedPattern]:
+        """扫描所有遥测会话，聚类出能够被程序化固化的高价值自愈模式。
+
+        ``skip_holdout``：签名落在 hold-out 集合的样本只用于评估，不进训练。
+        用考卷当教材，胜率就不再是胜率。
+        ``evicted_trajectories``：已被淘汰技能的来源轨迹，按 plan 的「淘汰即回滚」跳过。
+        """
         if not self.telemetry_dir.exists():
             return []
 
+        evicted = evicted_trajectories or set()
         clusters: Dict[str, List[Dict[str, Any]]] = {}
 
         for json_file in self.telemetry_dir.glob("*.json"):
@@ -62,6 +75,10 @@ class TrajectoryMiner:
                     session = json.load(f)
 
                 if session.get("final_verdict") != "SUCCESS":
+                    continue
+
+                trace_id = session.get("trace_id", json_file.stem)
+                if trace_id in evicted:
                     continue
 
                 lang = session.get("task_meta", {}).get("language", "python")
@@ -74,6 +91,8 @@ class TrajectoryMiner:
                             "task_description", ""
                         )
                         sig = self.extract_error_signature(err_msg)
+                        if skip_holdout and is_holdout(sig):
+                            continue
                         cluster_key = f"{lang}@@{sig}"
 
                         if cluster_key not in clusters:
@@ -81,7 +100,7 @@ class TrajectoryMiner:
 
                         clusters[cluster_key].append(
                             {
-                                "session_id": session.get("trace_id", json_file.stem),
+                                "session_id": trace_id,
                                 "language": lang,
                                 "signature": sig,
                                 "error_msg": err_msg,

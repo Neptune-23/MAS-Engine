@@ -27,6 +27,12 @@ mcp_server/venv/
 backups/
 
 # ==========================================
+# 2c. 自演化技能运行期状态（账本与淘汰目录）
+# ==========================================
+kernel/skills/_state/
+kernel/skills/_evicted/
+
+# ==========================================
 # 3. 自动化测试与代码质检缓存
 # ==========================================
 .pytest_cache/
@@ -47,6 +53,7 @@ update_temp.zip
 # ==========================================
 data/telemetry/*.json
 !data/telemetry/.gitkeep
+data/rsi/
 dataset_*_team.json
 trajectories/*.jsonl
 !trajectories/.gitkeep
