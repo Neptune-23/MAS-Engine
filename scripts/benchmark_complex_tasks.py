@@ -158,7 +158,9 @@ def run_benchmark():
     try:
       provider = LocalLLMProvider(
           base_url="http://127.0.0.1:8000/v1",
-          default_model="mas-fixer-specialist",
+          # 必须是 mas_service.py ADAPTER_MAP 里的真实角色名；
+          # 写错的后果是服务端静默 fallback 到 mas-architect，压测数字失真。
+          default_model="mas-fixer",
       )
     except Exception as e:
       print(f"❌ 无法连接本地推理服务: {e}")

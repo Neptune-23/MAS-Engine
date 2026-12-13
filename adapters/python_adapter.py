@@ -2,6 +2,7 @@ import ast
 import json
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Set, Tuple
 
@@ -79,7 +80,8 @@ class PythonAdapter(BaseLanguageAdapter):
         return source_files, test_files
 
     def get_test_command(self, project_path: Path) -> str:
-        return "pytest -v --tb=short"
+        # 用当前解释器，避免 shell PATH 里没有 pytest 导致「测试不可用」被误判为代码失败
+        return f'"{sys.executable}" -m pytest -v --tb=short'
 
     def get_code_slice(self, file_path: Path, target_line: int, window: int = 15) -> Dict[str, Any]:
         if not file_path.exists():
