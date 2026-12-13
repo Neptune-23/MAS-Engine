@@ -6,7 +6,7 @@ from pathlib import Path as _Path
 _sys.path.insert(0, str(_Path(__file__).resolve().parents[2]))
 
 
-from llm_provider import get_llm_provider  # noqa: E402
+from mcp_server.llm_provider import get_llm_provider  # noqa: E402
 
 provider = get_llm_provider()
 print("PROBE:", provider.probe())
