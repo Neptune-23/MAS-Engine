@@ -59,6 +59,28 @@ def gate_is_enforcing() -> bool:
 # 超出的按「源码 → 测试 → 文档」优先级截断，保证核心先落盘。
 MAX_PLANNED_FILES = 5
 
+# fixer 连续「零改动」几次判定为无解。6.7B 在签名级缺陷上会把输入原样吐回来，
+# 每次重试都消耗一轮迭代预算，必须有个明确的止损点。
+FIXER_NOOP_LIMIT = 2
+
+
+def classify_fixer_output(fixed_code: str, source_content: str) -> tuple[bool, str]:
+    """判断 fixer 输出是否等于「什么都没做」。返回 (is_noop, reason)。
+
+    实测依据（scripts/probes/probe_fixer_hard.py）：把可变默认值 `tags=[]`
+    这种签名级缺陷喂给 mas-fixer，它会原样返回输入——语法合法、JSON 合法、
+    不报异常，但一个字符都没改。直接写盘会得到「看着修了一版、测试还是红」
+    的假动作，把重试次数耗光。空输出同理，写下去等于清空目标文件。
+    """
+    fixed = (fixed_code or "").strip()
+    source = (source_content or "").strip()
+    if not fixed:
+        return True, "空输出"
+    if fixed == source:
+        return True, "与源码完全一致"
+    return False, ""
+
+
 def record_precheck_rejection(
     event_store: EventStore,
     task_id: str,
@@ -1289,6 +1311,72 @@ class TaskSession:
                 return STOP
         fixed_code = self.adapter.clean_format_code(fixer_resp)
 
+        # 零改动守卫：先判「有没有改」，再谈「改得对不对」。
+        noop, noop_reason = classify_fixer_output(fixed_code, source_content)
+        if noop:
+            noop_count = int(self.context.get("fixer_noop_count", 0) or 0) + 1
+            self.context["fixer_noop_count"] = noop_count
+            _w(
+                f"⚠️ [Fixer] 本次输出{noop_reason}，判定无实际改动"
+                f"（{noop_count}/{FIXER_NOOP_LIMIT}），不写盘\n"
+            )
+            self.telemetry_steps.append(
+                {
+                    "role": "fixer",
+                    "stage": "self_healing",
+                    "file": target_rel_file,
+                    "error_input": err_text[:500],
+                    "source_slice": source_content[:500],
+                    "response": fixed_code[:2000],
+                    "applied": False,
+                    "passed": False,
+                    "via": "llm",
+                    "skill_id": "",
+                    "signature": "",
+                    "noop": True,
+                    "noop_reason": noop_reason,
+                }
+            )
+            # 把「你上次等于没改」写回下一轮 prompt，否则同样的输入会得到同样的输出
+            self.context["last_rejection"] = (
+                f"上一次输出{noop_reason}，文件没有任何实际改动；"
+                "必须输出与原文件不同、真正修掉缺陷的完整源码。"
+            )
+            self.task_ctx.record_attempt(
+                error_type="fixer_noop",
+                error_detail=f"{noop_reason}: {target_rel_file}",
+                stage="self_healing",
+            )
+            self.emit(
+                EventKind.PATCH_APPLIED,
+                {
+                    "stage": "self_healing",
+                    "status": "noop",
+                    "reason": noop_reason,
+                    "file": target_rel_file,
+                    "count": noop_count,
+                },
+            )
+            if noop_count >= FIXER_NOOP_LIMIT:
+                reason = f"Fixer 连续 {noop_count} 次无实际改动（{noop_reason}）"
+                _w(f"❌ {reason}，判定无解，转人工\n")
+                self.emit(
+                    EventKind.CIRCUIT_BREAK,
+                    {
+                        "kind": "fixer_noop",
+                        "count": noop_count,
+                        "stage": self.current_state,
+                    },
+                )
+                self.transition(
+                    AgentState.HUMAN_INTERRUPT,
+                    {**self.context, "failure_reason": reason},
+                    reason="fixer_noop",
+                )
+                self.context = {**self.context, "failure_reason": reason}
+                return STOP
+            return CONTINUE
+
         healing_chunk = ActionChunk(
             chunk_id=f"chk_heal_{int(time.time())}",
             intent=f"修复 {target_rel_file} 缺陷",
@@ -1335,6 +1423,8 @@ class TaskSession:
 
         if heal_res.status == ChunkStatus.COMPLETED:
             _w(f"✅ 修复动作块成功应用至: {source_file_path}\n")
+            # 真写进去了才清零：连续计数必须只统计「连着没改」的那几次
+            self.context["fixer_noop_count"] = 0
             self.task_ctx.record_artifact(target_rel_file, fixed_code, produced_by="fixer")
             self.emit(
                 EventKind.PATCH_APPLIED,
